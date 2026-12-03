@@ -114,8 +114,14 @@ def fetch_month(symbol, year, month):
                         ts = int(row[0])
                     except ValueError:
                         continue  # header row
+                    # Binance kline timestamps are ms (~1.7e12 today) or occasionally
+                    # us (~1.7e15). Anything above ~1e11 is not plain unix-seconds
+                    # (unix seconds won't exceed 1e11 until the year 5138), so divide
+                    # down to seconds. us (>1e14) needs an extra /1000 vs ms.
                     if ts > 10**14:
-                        ts = ts // 1000
+                        ts = ts // 1000  # us -> ms
+                    if ts > 10**11:
+                        ts = ts // 1000  # ms -> s
                     o, h, l, c = float(row[1]), float(row[2]), float(row[3]), float(row[4])
                     out.append((ts, o, h, l, c))
     except Exception:
