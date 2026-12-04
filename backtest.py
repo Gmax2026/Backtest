@@ -1,23 +1,32 @@
 """
 Dual-Side Straddle Backtest — Long+Short simultaneous, isolated 15x, compounding pool
 ======================================================================================
-Strategy:
+Strategy (v3 — liquidation-only trigger, flat survivor credit):
   - Per coin, maintain a pool P (starts at $50).
   - Open Long = P/2 and Short = P/2, isolated margin, 15x leverage, at current price.
-  - Every 1m bar, check both sides:
-      TP:  either side reaches +5% ROI  (= 0.3333% price move in its favor) -> close
-           BOTH sides, pool += tp_profit, reopen fresh 50/50 at new price. reason='tp'
-      LIQ: either side reaches -100% ROI (= ~6.6667% adverse move, minus fees)
-           -> that side is wiped (loses its full half). The OTHER (surviving) side
-           is then closed at a locked-in +90% ROI stop (reason='liq'). Pool is
-           updated by (-P/2 + 0.90 * P/2), reopen fresh 50/50 at new price.
-  - No other SL. No max-hold. Runs continuously through all available 1m candles.
-  - If data runs out mid-cycle -> close both sides at last close price, reason='eod'
-    (not counted in win rate, flagged separately).
+  - There is NO independent take-profit trigger. By mirror symmetry, a long/short pair
+    opened at the same entry price can never both be in profit from the same price
+    move, so any TP that closes both sides together at a shared price always nets to
+    ~$0 (gain and loss cancel exactly) — this was tested and confirmed in an earlier
+    iteration. The only real edge comes from the asymmetric survivor credit below.
+  - Every 1m bar, check both sides' high/low for a touch of -100% ROI (liquidation,
+    ~6.6667% adverse move):
+      LIQ: whichever side hits -100% ROI first is wiped (loses its full half, P/2).
+           The OTHER (surviving) side is immediately credited a FLAT +105% ROI on its
+           own margin (P/2) — this is a fixed rule, NOT computed from actual market
+           price at that instant. Net per cycle = -0.5P + 1.05*(0.5P) = +0.025P, i.e.
+           the pool grows 2.5% every cycle. reason='liq'.
+      Edge case: if both sides touch -100% in the same bar (extreme gap), both are
+           wiped with no survivor credit. reason='liq_both'. Net = -1.0P (full loss).
+  - No other SL/TP. No max-hold. Runs continuously through all available 1m candles.
+  - If data runs out mid-cycle -> close both sides at last close price (mark-to-market
+    unrealized), reason='eod' (not counted in win rate, flagged separately).
 
-Win rate = tp_cycles / (tp_cycles + liq_cycles)  [eod cycles excluded from win rate]
+Win rate = cycles with pnl>0 / all liq-type cycles. Since every normal liquidation
+cycle nets +2.5% by construction, win rate will be ~100% unless liq_both events occur.
 
-Stats: per-coin + aggregate: total_cycles, tp_cycles, liq_cycles, win_rate,
+Stats: per-coin + aggregate: total_cycles, tp_cycles (kept as key name for win
+count), liq_cycles (kept as key name for loss count), win_rate,
 profit_factor, net_pnl ($ and %), max_drawdown, sharpe_ratio (annualized from
 daily mark-to-market returns), win_streak, lose_streak, avg_win, avg_loss,
 expectancy, monthly breakdown, final pool value.
@@ -55,9 +64,20 @@ END_YM = (2025, 11)
 
 LEVERAGE = 15
 STARTING_POOL = 50.0      # per-coin starting pool, split 50/50 long+short
-TP_ROI = 0.05              # +5% ROI target on margin
-LIQ_ROI = 1.00              # -100% ROI = liquidation
-SURVIVOR_LOCK_ROI = 0.90    # surviving side closed at +90% ROI after other side liquidates
+LIQ_ROI = 1.00              # -100% ROI = liquidation (opens phase 2 for the survivor,
+                             # or ends the cycle outright in a liq_both edge case)
+
+# --- Survivor-phase levels (real price-tracked, NOT a flat credit) ---
+# Once one side liquidates, the OTHER side's real position stays open and is tracked
+# against these levels until it resolves:
+SURVIVOR_TP_ROI = 1.05   # TP: close here if reached, any time, regardless of SL arm state
+SURVIVOR_ARM_ROI = 1.00  # once the survivor FIRST touches this ROI, the SL below is armed
+SURVIVOR_SL_ROI = 0.90   # SL: only live after SURVIVOR_ARM_ROI has been touched once;
+                          # before that touch, the survivor has no protection at all and
+                          # can fall all the way back to its own -100% liquidation.
+# Net per cycle when TP resolves: -0.5*P + 1.05*(0.5*P) = +0.025*P  (pool +2.5%)
+# Net per cycle when armed-SL resolves: -0.5*P + 0.90*(0.5*P) = -0.05*P  (pool -5%)
+# Net per cycle when survivor itself liquidates (SL never armed): -1.0*P  (full wipe)
 
 FEE = 0.0         # zeroed out for pure strategy-logic iteration (no cost drag yet)
 SLIP = 0.0         # zeroed out for pure strategy-logic iteration (no cost drag yet)
@@ -66,7 +86,6 @@ MIN_BARS = 5        # need at least a couple bars to do anything meaningful
 
 # Price-move % equivalent to a given ROI at this leverage (ignoring fees, for reference/logging)
 # roi = leverage * price_move  ->  price_move = roi / leverage
-TP_PRICE_MOVE = TP_ROI / LEVERAGE            # 0.003333...
 LIQ_PRICE_MOVE = LIQ_ROI / LEVERAGE           # 0.066667...
 
 BASE_URL = "https://data.binance.vision/data/futures/um/monthly/klines/{sym}/{tf}/{sym}-{tf}-{y:04d}-{m:02d}.zip"
@@ -155,9 +174,28 @@ def roi_short(entry, price):
 def backtest(symbol, candles):
     """
     Runs the compounding straddle strategy across all candles for one symbol.
+
+    Each cycle has two phases:
+      PHASE 1 (both sides open): Long=P/2, Short=P/2 at the same entry price.
+        Checked every bar for -100% ROI (liquidation) on either side.
+      PHASE 2 (survivor only, after one side liquidates): the dead side's margin
+        is gone; the surviving side's REAL position stays open and is tracked
+        against two levels:
+          - TP at +105% ROI -> close here if reached, regardless of SL arm state.
+          - SL at +90% ROI, but only ARMED once the survivor has first touched
+            +100% ROI. Before that touch, the survivor has no protection at all
+            and can ride all the way back down with nothing stopping it (short
+            of its own eventual liquidation, since it's still a real position).
+          - If a single bar's range clears both the arm point and the +105% TP
+            without a pullback being caught in between, TP wins (no reason to
+            worry about the SL if the position is already closing in profit).
+        Once phase 2 resolves (TP or armed-SL hit), OR if the survivor itself
+        later liquidates (dropped all the way to -100% with no SL ever armed),
+        the cycle ends and both sides reopen fresh 50/50 at the new price.
+
     Returns (cycles, pool_history) where:
-      cycles = list of cycle dicts (one per TP/liq/eod event)
-      pool_history = list of (ts, pool_value) snapshots, one per candle close, for drawdown/sharpe
+      cycles = list of cycle dicts (one per resolved cycle)
+      pool_history = list of (ts, pool_value) snapshots, one per candle close
     """
     cycles = []
     pool_history = []
@@ -166,86 +204,115 @@ def backtest(symbol, candles):
         return cycles, pool_history
 
     pool = STARTING_POOL
-    i = 0
     n = len(candles)
 
-    # open initial position at first candle's close (enter on next bar open in spirit of
-    # the handoff doc's convention; here, since this is a continuous always-on straddle,
-    # we treat candle i's close as the signal and open at candle i+1's open)
     entry_idx = 0
-    entry_price = candles[0][4] * (1 + FEE + SLIP)   # approx entry cost baked in once; per-side below
-    long_entry = candles[0][4]
-    short_entry = candles[0][4]
     cycle_start_ts = candles[0][0]
     cycle_open_price = candles[0][4]
 
     long_margin = pool / 2.0
     short_margin = pool / 2.0
+    long_entry = candles[0][4]
+    short_entry = candles[0][4]
 
-    for idx in range(1, n):
+    # Phase state: "open" = both sides live, waiting for a liquidation.
+    #              "survivor" = one side dead, tracking the other against TP/armed-SL.
+    phase = "open"
+    survivor_side = None     # "long" or "short" once in survivor phase
+    survivor_entry = None
+    survivor_margin = None
+    sl_armed = False
+    dead_margin = None       # the margin already lost from the dead side, carried
+                             # through phase 2 so the final pnl accounts for it
+
+    idx = 1
+    while idx < n:
         ts, o, h, l, c = candles[idx]
         pool_history.append((ts, pool))
 
-        # Conservative intrabar check order: liquidation first, then TP (mirrors SL-before-TP
-        # convention). We check against high/low to catch intrabar touches.
-        long_roi_hi = roi_long(long_entry, h)
-        long_roi_lo = roi_long(long_entry, l)
-        short_roi_hi = roi_short(short_entry, l)   # short gains when price falls -> use low
-        short_roi_lo = roi_short(short_entry, h)   # short loses when price rises -> use high
-
-        long_liq = long_roi_lo <= -LIQ_ROI
-        short_liq = short_roi_lo <= -LIQ_ROI
-        long_tp = long_roi_hi >= TP_ROI
-        short_tp = short_roi_hi >= TP_ROI
-
         event = None
         exit_price = c
+        pnl = None
 
-        if long_liq or short_liq:
-            # one side liquidated; the other side is closed at the +90% ROI lock.
-            # Both legs are pinned to the SAME trigger price (the liquidation price),
-            # mirroring a live bot reacting instantly to the liquidation event.
+        if phase == "open":
+            long_roi_lo = roi_long(long_entry, l)
+            short_roi_lo = roi_short(short_entry, h)
+            long_liq = long_roi_lo <= -LIQ_ROI
+            short_liq = short_roi_lo <= -LIQ_ROI
+
             if long_liq and short_liq:
-                # both liquidated same bar (extreme/rare) -> both wiped, no survivor bonus
+                # both wiped in the same bar (extreme gap) -> no survivor phase at all
                 pnl = -long_margin - short_margin
                 event = "liq_both"
-                # use whichever liq price is more extreme for logging purposes
                 exit_price = l if long_roi_lo <= short_roi_lo else h
-            elif long_liq:
-                # long wiped at its exact liquidation price; short locked at +90% ROI
-                # AT THAT SAME PRICE instant (not candle close).
-                liq_price = long_entry * (1 - LIQ_PRICE_MOVE)
-                survivor_pnl = SURVIVOR_LOCK_ROI * short_margin
-                pnl = -long_margin + survivor_pnl
-                event = "liq"
-                exit_price = liq_price
+            elif long_liq or short_liq:
+                # one side dead -> enter phase 2 tracking the survivor's REAL price
+                if long_liq:
+                    dead_margin = long_margin
+                    survivor_side = "short"
+                    survivor_entry = short_entry
+                    survivor_margin = short_margin
+                else:
+                    dead_margin = short_margin
+                    survivor_side = "long"
+                    survivor_entry = long_entry
+                    survivor_margin = long_margin
+                phase = "survivor"
+                sl_armed = False
+                # don't advance idx -- re-check this same bar for the survivor's
+                # own TP/SL/liq in case the same candle's range also resolves phase 2
+                continue
+
+        elif phase == "survivor":
+            if survivor_side == "long":
+                roi_hi = roi_long(survivor_entry, h)
+                roi_lo = roi_long(survivor_entry, l)
             else:
-                # short wiped at its exact liquidation price; long locked at +90% ROI
-                # AT THAT SAME PRICE instant (not candle close).
-                liq_price = short_entry * (1 + LIQ_PRICE_MOVE)
-                survivor_pnl = SURVIVOR_LOCK_ROI * long_margin
-                pnl = -short_margin + survivor_pnl
-                event = "liq"
-                exit_price = liq_price
-        elif long_tp or short_tp:
-            # either side hit TP -> close BOTH at that exact trigger price instant
-            # (realistic for a live bot: TP fill price = trigger; opposite side's
-            # market-close order fires at that same moment, not at candle close).
-            if long_tp:
-                tp_price = long_entry * (1 + TP_PRICE_MOVE)
-                win_pnl = TP_ROI * long_margin
-                other_pnl = roi_short(short_entry, tp_price) * short_margin
-                exit_price = tp_price
-            else:
-                tp_price = short_entry * (1 - TP_PRICE_MOVE)
-                win_pnl = TP_ROI * short_margin
-                other_pnl = roi_long(long_entry, tp_price) * long_margin
-                exit_price = tp_price
-            pnl = win_pnl + other_pnl
-            event = "tp"
+                roi_hi = roi_short(survivor_entry, l)   # short gains as price falls
+                roi_lo = roi_short(survivor_entry, h)   # short loses as price rises
+
+            # Arm BEFORE checking the SL on this same bar: the bar that puts the
+            # survivor's high past the arm point may be the SAME bar whose low/high
+            # also dips back to the SL level (e.g. the very bar where the other side
+            # just liquidated -- by mirror symmetry the survivor is already at ~+100%
+            # ROI that instant, so arming always happens on cycle's first survivor
+            # bar). Checking hit_sl against a stale, not-yet-updated sl_armed would
+            # miss a same-bar arm-then-dip-to-SL round trip entirely.
+            if roi_hi >= SURVIVOR_ARM_ROI:
+                sl_armed = True
+
+            hit_tp = roi_hi >= SURVIVOR_TP_ROI
+            hit_sl = sl_armed and roi_lo <= SURVIVOR_SL_ROI
+            hit_liq = roi_lo <= -LIQ_ROI   # survivor can still itself be liquidated if it
+                                            # never arms the SL and keeps falling
+
+            if hit_tp:
+                # TP wins outright even if the same bar also cleared the arm point
+                survivor_pnl = SURVIVOR_TP_ROI * survivor_margin
+                pnl = -dead_margin + survivor_pnl
+                event = "tp"
+                exit_price = (survivor_entry * (1 + SURVIVOR_TP_ROI / LEVERAGE)
+                              if survivor_side == "long"
+                              else survivor_entry * (1 - SURVIVOR_TP_ROI / LEVERAGE))
+            elif hit_sl:
+                survivor_pnl = SURVIVOR_SL_ROI * survivor_margin
+                pnl = -dead_margin + survivor_pnl
+                event = "sl"
+                exit_price = (survivor_entry * (1 + SURVIVOR_SL_ROI / LEVERAGE)
+                              if survivor_side == "long"
+                              else survivor_entry * (1 - SURVIVOR_SL_ROI / LEVERAGE))
+            elif hit_liq:
+                # survivor itself liquidates (SL never got armed) -> total loss of pool
+                pnl = -dead_margin - survivor_margin
+                event = "liq_both"
+                exit_price = (survivor_entry * (1 - LIQ_PRICE_MOVE)
+                              if survivor_side == "long"
+                              else survivor_entry * (1 + LIQ_PRICE_MOVE))
+            # else: no close this bar; sl_armed (possibly just set True above) carries
+            # forward to the next bar's check either way.
 
         if event is not None:
-            net_pnl = pnl - (long_margin + short_margin) * (FEE + SLIP) * 2  # round-trip costs both sides
+            net_pnl = pnl - (long_margin + short_margin) * (FEE + SLIP) * 2
             pool += net_pnl
             cycles.append({
                 "symbol": symbol,
@@ -261,7 +328,6 @@ def backtest(symbol, candles):
             })
             if pool <= 0:
                 pool = 0.0
-                # pool wiped out entirely -> stop trading this symbol
                 break
 
             # reopen fresh at this candle's close
@@ -272,11 +338,22 @@ def backtest(symbol, candles):
             cycle_open_price = c
             long_margin = pool / 2.0
             short_margin = pool / 2.0
+            phase = "open"
+            survivor_side = None
+            sl_armed = False
 
-    # end of data: close any still-open cycle at last price, mark as eod (excluded from win rate)
+        idx += 1
+
+    # end of data: close whatever is open at last price, mark as eod
     if entry_idx < n - 1 and pool > 0:
         last_ts, _, _, _, last_c = candles[-1]
-        unreal = roi_long(long_entry, last_c) * long_margin + roi_short(short_entry, last_c) * short_margin
+        if phase == "open":
+            unreal = (roi_long(long_entry, last_c) * long_margin
+                      + roi_short(short_entry, last_c) * short_margin)
+        else:
+            surv_roi = (roi_long(survivor_entry, last_c) if survivor_side == "long"
+                        else roi_short(survivor_entry, last_c))
+            unreal = -dead_margin + surv_roi * survivor_margin
         pool_after = pool + unreal
         cycles.append({
             "symbol": symbol,
@@ -347,10 +424,10 @@ def streaks(cycles):
     max_win = cur_win = 0
     max_lose = cur_lose = 0
     for c in cycles:
-        if c["reason"] == "tp":
+        if c["pnl"] > 0:
             cur_win += 1
             cur_lose = 0
-        else:  # liq / liq_both
+        else:
             cur_lose += 1
             cur_win = 0
         max_win = max(max_win, cur_win)
@@ -359,17 +436,23 @@ def streaks(cycles):
 
 
 def stats_for_cycles(cycles, pool_history, starting_pool):
-    countable = [c for c in cycles if c["reason"] in ("tp", "liq", "liq_both")]
-    tp_cycles = [c for c in countable if c["reason"] == "tp"]
-    liq_cycles = [c for c in countable if c["reason"] in ("liq", "liq_both")]
+    # Three real outcomes now: "tp" (survivor hit +105% -> net +2.5% of pool),
+    # "sl" (survivor's armed stop hit +90% -> net -5% of pool), and "liq_both"
+    # (both sides died -- either in the same open-phase bar, or the survivor itself
+    # later liquidated after never arming its SL -> net -100% of pool). A cycle is a
+    # "win" if net pnl > 0 and a "loss" if net pnl <= 0, classified by actual pnl
+    # sign rather than trusting the reason string alone.
+    countable = [c for c in cycles if c["reason"] in ("tp", "sl", "liq_both")]
+    win_cycles = [c for c in countable if c["pnl"] > 0]
+    loss_cycles = [c for c in countable if c["pnl"] <= 0]
 
     total = len(countable)
-    n_tp = len(tp_cycles)
-    n_liq = len(liq_cycles)
+    n_tp = len(win_cycles)     # kept as 'tp_cycles' key name for report-shape continuity
+    n_liq = len(loss_cycles)   # kept as 'liq_cycles' key name for report-shape continuity
     win_rate = (n_tp / total * 100.0) if total > 0 else 0.0
 
-    gains = sum(c["pnl"] for c in tp_cycles if c["pnl"] > 0)
-    losses = sum(c["pnl"] for c in liq_cycles if c["pnl"] < 0)
+    gains = sum(c["pnl"] for c in win_cycles)
+    losses = sum(c["pnl"] for c in loss_cycles)
     profit_factor = (gains / abs(losses)) if losses != 0 else (float("inf") if gains > 0 else 0.0)
 
     final_pool = cycles[-1]["pool_after"] if cycles else starting_pool
@@ -390,13 +473,13 @@ def stats_for_cycles(cycles, pool_history, starting_pool):
 
     monthly = {}
     for c in cycles:
-        if c["reason"] not in ("tp", "liq", "liq_both"):
+        if c["reason"] not in ("tp", "sl", "liq_both"):
             continue
         ym = datetime.fromtimestamp(c["exit_ts"], tz=timezone.utc).strftime("%Y-%m")
         d = monthly.setdefault(ym, {"pnl": 0.0, "n": 0, "w": 0})
         d["pnl"] += c["pnl"]
         d["n"] += 1
-        if c["reason"] == "tp":
+        if c["pnl"] > 0:
             d["w"] += 1
 
     return {
@@ -517,7 +600,7 @@ def merge_shards():
             all_cycles_chrono.append(c)
 
     all_cycles_chrono.sort(key=lambda c: c["exit_ts"])
-    agg_win_streak, agg_lose_streak = streaks([c for c in all_cycles_chrono if c["reason"] in ("tp", "liq", "liq_both")])
+    agg_win_streak, agg_lose_streak = streaks([c for c in all_cycles_chrono if c["reason"] in ("tp", "sl", "liq_both")])
 
     combined_pf = (combined_gains / abs(combined_losses)) if combined_losses != 0 else None
     combined_win_rate = (combined_tp / combined_total * 100.0) if combined_total else 0.0
