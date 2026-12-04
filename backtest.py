@@ -36,6 +36,7 @@ import csv
 import io
 import json
 import math
+import os
 import sys
 import time
 import urllib.request
@@ -70,12 +71,16 @@ LIQ_ROI = 1.00              # -100% ROI = liquidation (opens phase 2 for the sur
 # --- Survivor-phase levels (real price-tracked, NOT a flat credit) ---
 # Once one side liquidates, the OTHER side's real position stays open and is tracked
 # against these levels until it resolves:
-SURVIVOR_TP_ROI = 1.05   # TP: close here if reached, any time, regardless of SL arm state
+#
+# SURVIVOR_TP_ROI is overridable via the BT_TP_ROI env var so the same script can be
+# run multiple times (e.g. a GitHub Actions matrix) at different TP targets without
+# duplicating the file. Defaults to 1.05 (105%) if unset.
+SURVIVOR_TP_ROI = float(os.environ.get("BT_TP_ROI", "1.05"))
 SURVIVOR_ARM_ROI = 1.00  # once the survivor FIRST touches this ROI, the SL below is armed
 SURVIVOR_SL_ROI = 0.90   # SL: only live after SURVIVOR_ARM_ROI has been touched once;
                           # before that touch, the survivor has no protection at all and
                           # can fall all the way back to its own -100% liquidation.
-# Net per cycle when TP resolves: -0.5*P + 1.05*(0.5*P) = +0.025*P  (pool +2.5%)
+# Net per cycle when TP resolves: -0.5*P + SURVIVOR_TP_ROI*(0.5*P)
 # Net per cycle when armed-SL resolves: -0.5*P + 0.90*(0.5*P) = -0.05*P  (pool -5%)
 # Net per cycle when survivor itself liquidates (SL never armed): -1.0*P  (full wipe)
 
@@ -505,10 +510,19 @@ def stats_for_cycles(cycles, pool_history, starting_pool):
 
 # ───────────────────────── Shard runner ─────────────────────────
 
+# Tag appended to every output filename so multiple TP variations (or any other
+# parameter sweep) run in parallel/sequence without overwriting each other's files.
+# Defaults to a value derived from the active TP so you always get a sane tag even
+# if BT_TAG isn't explicitly set.
+BT_TAG = os.environ.get("BT_TAG", f"tp{SURVIVOR_TP_ROI*100:.0f}")
+
+
 def run_shard(shard_idx):
     symbols = ALL_SYMBOLS[shard_idx::NUM_SHARDS]
     shard_result = {
         "shard": shard_idx,
+        "tag": BT_TAG,
+        "tp_roi": SURVIVOR_TP_ROI,
         "symbols": symbols,
         "with_data": [],
         "per_symbol": {},
@@ -518,7 +532,7 @@ def run_shard(shard_idx):
 
     if not symbols:
         shard_result["elapsed"] = time.time() - t0
-        with open(f"shard_{shard_idx}.json", "w") as f:
+        with open(f"shard_{shard_idx}_{BT_TAG}.json", "w") as f:
             json.dump(shard_result, f)
         return
 
@@ -541,7 +555,7 @@ def run_shard(shard_idx):
         shard_result["error"] = "No symbols returned data — possible geo-block or Binance archive access issue."
         print(f"ERROR: shard {shard_idx} got 0 symbols with data. Aborting shard with error flag.", file=sys.stderr)
 
-    with open(f"shard_{shard_idx}.json", "w") as f:
+    with open(f"shard_{shard_idx}_{BT_TAG}.json", "w") as f:
         json.dump(shard_result, f)
 
 
@@ -554,7 +568,7 @@ def merge_shards():
     errors = []
 
     for i in range(NUM_SHARDS):
-        path = f"shard_{i}.json"
+        path = f"shard_{i}_{BT_TAG}.json"
         try:
             with open(path) as f:
                 shard = json.load(f)
@@ -568,9 +582,9 @@ def merge_shards():
 
     if not all_with_data:
         report = {"error": "No symbols had data across any shard. Aborting.", "errors": errors}
-        with open("backtest_report.json", "w") as f:
+        with open(f"backtest_report_{BT_TAG}.json", "w") as f:
             json.dump(report, f, indent=2)
-        with open("backtest_summary.txt", "w") as f:
+        with open(f"backtest_summary_{BT_TAG}.txt", "w") as f:
             f.write("BACKTEST FAILED\n" + "\n".join(errors))
         print("ERROR: no data across all shards.", file=sys.stderr)
         return
@@ -608,6 +622,8 @@ def merge_shards():
     combined_net_pnl_pct = (combined_net_pnl / combined_starting * 100.0) if combined_starting else 0.0
 
     report = {
+        "tag": BT_TAG,
+        "tp_roi": SURVIVOR_TP_ROI,
         "period": f"{START_YM[0]}-{START_YM[1]:02d} to {END_YM[0]}-{END_YM[1]:02d}",
         "timeframe": TIMEFRAME,
         "leverage": LEVERAGE,
@@ -629,12 +645,12 @@ def merge_shards():
         "per_coin": per_coin_summary,
     }
 
-    with open("backtest_report.json", "w") as f:
+    with open(f"backtest_report_{BT_TAG}.json", "w") as f:
         json.dump(report, f, indent=2)
 
     # summary.txt
     lines = []
-    lines.append("DUAL-SIDE STRADDLE BACKTEST SUMMARY")
+    lines.append(f"DUAL-SIDE STRADDLE BACKTEST SUMMARY  (TP={SURVIVOR_TP_ROI*100:.0f}%, tag={BT_TAG})")
     lines.append("=" * 50)
     lines.append(f"Period: {report['period']}  Timeframe: {TIMEFRAME}  Leverage: {LEVERAGE}x")
     lines.append(f"Symbols attempted: {len(report['symbols_attempted'])}  With data: {len(report['symbols_with_data'])}")
@@ -676,7 +692,7 @@ def merge_shards():
         wr = (d["w"] / d["n"] * 100.0) if d["n"] else 0.0
         lines.append(f"{ym}: pnl=${d['pnl']:8.2f}  n={d['n']:4d}  wr={wr:5.1f}%")
 
-    with open("backtest_summary.txt", "w") as f:
+    with open(f"backtest_summary_{BT_TAG}.txt", "w") as f:
         f.write("\n".join(lines))
 
 
