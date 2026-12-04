@@ -1,4 +1,4 @@
-name: Dual-Side Straddle Backtest
+name: Dual-Side Straddle Backtest (TP Sweep)
 
 on:
   workflow_dispatch:
@@ -10,6 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        tp_roi: ["1.05", "1.08", "1.10"]
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
 
     steps:
@@ -19,20 +20,26 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Run shard ${{ matrix.shard }}
+      - name: Run shard ${{ matrix.shard }} @ TP ${{ matrix.tp_roi }}
+        env:
+          BT_TP_ROI: ${{ matrix.tp_roi }}
         run: python backtest.py ${{ matrix.shard }}
 
       - name: Upload shard result
         uses: actions/upload-artifact@v4
         with:
-          name: shard-${{ matrix.shard }}
-          path: shard_${{ matrix.shard }}.json
+          name: shard-${{ matrix.tp_roi }}-${{ matrix.shard }}
+          path: shard_${{ matrix.shard }}_tp*.json
           retention-days: 1
 
   merge:
     needs: backtest
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        tp_roi: ["1.05", "1.08", "1.10"]
 
     steps:
       - uses: actions/checkout@v4
@@ -41,21 +48,23 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Download all shards
+      - name: Download all shards for TP ${{ matrix.tp_roi }}
         uses: actions/download-artifact@v4
         with:
-          pattern: shard-*
+          pattern: shard-${{ matrix.tp_roi }}-*
           merge-multiple: true
 
       - name: Merge and generate report
+        env:
+          BT_TP_ROI: ${{ matrix.tp_roi }}
         run: python backtest.py merge
 
       - name: Zip results
-        run: zip backtest_results.zip backtest_report.json backtest_summary.txt
+        run: zip backtest_results_tp${{ matrix.tp_roi }}.zip backtest_report_*.json backtest_summary_*.txt
 
       - name: Upload final zip
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-results
-          path: backtest_results.zip
+          name: backtest-results-tp${{ matrix.tp_roi }}
+          path: backtest_results_tp${{ matrix.tp_roi }}.zip
           retention-days: 30
